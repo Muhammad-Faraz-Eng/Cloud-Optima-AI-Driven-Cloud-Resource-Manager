@@ -8,41 +8,36 @@ DB_NAME = os.getenv("DB_NAME", "cloud_optima")
 DB_USER = os.getenv("DB_USER", "cloud_optima_user")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "cloud_optima_password")
 
-import time
+_decisions_store = []
+_db_available = None
+
 
 def get_db_connection():
-    max_retries = 5
-    retry_delay = 5
-    for i in range(max_retries):
-        try:
-            conn = psycopg2.connect(
-                host=DB_HOST,
-                port=DB_PORT,
-                dbname=DB_NAME,
-                user=DB_USER,
-                password=DB_PASSWORD
-            )
-            return conn
-        except Exception as e:
-            if i < max_retries - 1:
-                print(f"Database connection failed ({e}). Retrying in {retry_delay}s... ({i+1}/{max_retries})")
-                time.sleep(retry_delay)
-            else:
-                print(f"Database connection failed after {max_retries} attempts. Falling back to in-memory storage simulation.")
-                return None
+    global _db_available
+    try:
+        conn = psycopg2.connect(
+            host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
+            user=DB_USER, password=DB_PASSWORD, connect_timeout=3
+        )
+        _db_available = True
+        return conn
+    except Exception as e:
+        if _db_available is not False:
+            print(f"[DB] Unavailable — using in-memory storage. ({e})")
+        _db_available = False
+        return None
+
 
 def init_db():
     conn = get_db_connection()
     if conn:
         cur = conn.cursor()
         cur.execute('''
-            CREATE TABLE IF NOT EXISTS metrics (
+            CREATE TABLE IF NOT EXISTS users (
                 id SERIAL PRIMARY KEY,
-                resource_id VARCHAR(50),
-                cpu_util FLOAT,
-                network_in FLOAT,
-                response_time FLOAT,
-                mode VARCHAR(20) DEFAULT 'SIMULATED',
+                name VARCHAR(100) NOT NULL,
+                email VARCHAR(255) UNIQUE NOT NULL,
+                password_hash VARCHAR(255) NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
@@ -51,60 +46,119 @@ def init_db():
                 id SERIAL PRIMARY KEY,
                 action VARCHAR(20),
                 reason TEXT,
+                provider VARCHAR(20) DEFAULT 'onpremise',
+                instance_id VARCHAR(100) DEFAULT 'unknown',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         ''')
+        # migrate: add columns that may be missing from older schema
+        cur.execute("ALTER TABLE decisions ADD COLUMN IF NOT EXISTS provider VARCHAR(20) DEFAULT 'onpremise'")
+        cur.execute("ALTER TABLE decisions ADD COLUMN IF NOT EXISTS instance_id VARCHAR(100) DEFAULT 'unknown'")
         conn.commit()
         cur.close()
         conn.close()
+        print("[DB] Connected and initialized.")
+    else:
+        print("[DB] Running with in-memory storage.")
 
-def insert_metric(resource_id, cpu_util, network_in, response_time, mode='SIMULATED'):
+
+def create_user(name, email, password_hash):
     conn = get_db_connection()
     if conn:
         try:
             cur = conn.cursor()
             cur.execute(
-                "INSERT INTO metrics (resource_id, cpu_util, network_in, response_time, mode) VALUES (%s, %s, %s, %s, %s)",
-                (resource_id, cpu_util, network_in, response_time, mode)
+                "INSERT INTO users (name, email, password_hash) VALUES (%s, %s, %s) RETURNING id",
+                (name, email, password_hash)
+            )
+            user_id = cur.fetchone()[0]
+            conn.commit()
+            cur.close()
+            conn.close()
+            return user_id
+        except Exception as e:
+            print(f"[DB] create_user failed: {e}")
+            conn.close()
+    return None
+
+
+def get_user_by_email(email):
+    conn = get_db_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, name, email, password_hash FROM users WHERE email=%s", (email,)
+            )
+            row = cur.fetchone()
+            cur.close()
+            conn.close()
+            if row:
+                return {"id": row[0], "name": row[1], "email": row[2], "password_hash": row[3]}
+        except Exception as e:
+            print(f"[DB] get_user_by_email failed: {e}")
+    return None
+
+
+def get_user_by_id(user_id):
+    conn = get_db_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            cur.execute("SELECT id, name, email FROM users WHERE id=%s", (user_id,))
+            row = cur.fetchone()
+            cur.close()
+            conn.close()
+            if row:
+                return {"id": row[0], "name": row[1], "email": row[2]}
+        except Exception as e:
+            print(f"[DB] get_user_by_id failed: {e}")
+    return None
+
+
+def log_decision(action, reason, provider='onpremise', instance_id='unknown'):
+    conn = get_db_connection()
+    if conn:
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO decisions (action, reason, provider, instance_id) VALUES (%s, %s, %s, %s)",
+                (action, reason, provider, instance_id)
             )
             conn.commit()
             cur.close()
             conn.close()
         except Exception as e:
-            print(f"Failed to insert metric: {e}")
+            print(f"[DB] log_decision failed: {e}")
     else:
-        # Simulation: print to console if DB is down
-        print(f"[MEMORY-STORE] Metric: {resource_id} CPU:{cpu_util}% Net:{network_in}KB/s Mode:{mode}")
+        _decisions_store.append({
+            "action": action, "reason": reason,
+            "provider": provider, "instance_id": instance_id,
+            "timestamp": datetime.now().strftime("%H:%M:%S")
+        })
+        if len(_decisions_store) > 300:
+            _decisions_store.pop(0)
 
-def get_latest_metrics(limit=10):
+
+def get_latest_decisions(limit=50, provider=None):
     conn = get_db_connection()
     if conn:
         cur = conn.cursor()
-        cur.execute("SELECT cpu_util, network_in, response_time, created_at, mode FROM metrics ORDER BY created_at DESC LIMIT %s", (limit,))
+        if provider and provider != 'all':
+            cur.execute(
+                "SELECT action, reason, provider, instance_id, created_at FROM decisions WHERE provider=%s ORDER BY created_at DESC LIMIT %s",
+                (provider, limit)
+            )
+        else:
+            cur.execute(
+                "SELECT action, reason, provider, instance_id, created_at FROM decisions ORDER BY created_at DESC LIMIT %s",
+                (limit,)
+            )
         rows = cur.fetchall()
         cur.close()
         conn.close()
-        return [{"cpu_util": r[0], "network_in": r[1], "response_time": r[2], "timestamp": r[3].strftime("%H:%M:%S"), "mode": r[4]} for r in reversed(rows)]
-    return []
+        return [{"action": r[0], "reason": r[1], "provider": r[2], "instance_id": r[3],
+                 "timestamp": r[4].strftime("%H:%M:%S")} for r in reversed(rows)]
 
-def log_decision(action, reason):
-    conn = get_db_connection()
-    if conn:
-        cur = conn.cursor()
-        cur.execute("INSERT INTO decisions (action, reason) VALUES (%s, %s)", (action, reason))
-        conn.commit()
-        cur.close()
-        conn.close()
-    else:
-        print(f"[MEMORY-STORE] Decision: {action} Reason: {reason}")
-
-def get_latest_decisions(limit=10):
-    conn = get_db_connection()
-    if conn:
-        cur = conn.cursor()
-        cur.execute("SELECT action, reason, created_at FROM decisions ORDER BY created_at DESC LIMIT %s", (limit,))
-        rows = cur.fetchall()
-        cur.close()
-        conn.close()
-        return [{"action": r[0], "reason": r[1], "timestamp": r[2].strftime("%H:%M:%S")} for r in reversed(rows)]
-    return []
+    store = _decisions_store if not provider or provider == 'all' else [d for d in _decisions_store if d.get("provider") == provider]
+    return list(store[-limit:])

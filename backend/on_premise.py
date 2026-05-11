@@ -35,14 +35,13 @@ class OnPremiseAdapter:
             self.last_net_io = current_net_io
             self.last_time = current_time
             
-            # Simulated response time based on CPU load (demo purposes)
-            simulated_latency = 20 + (cpu_util * 0.5) + random.uniform(0, 5)
-            
+            disk = psutil.disk_usage('/')
             return {
                 "cpu_util": cpu_util,
-                "network_in": kb_per_sec,
-                "response_time": simulated_latency,
+                "network_in": round(kb_per_sec, 2),
+                "response_time": round(20 + (cpu_util * 0.5) + random.uniform(0, 5), 2),
                 "memory_util": mem_util,
+                "disk_percent": round(disk.percent, 1),
                 "mode": "ON_PREMISE"
             }
         except Exception as e:

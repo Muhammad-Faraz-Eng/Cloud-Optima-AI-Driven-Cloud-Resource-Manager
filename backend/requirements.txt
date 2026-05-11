@@ -1,8 +1,10 @@
 flask
 flask-cors
+flask-jwt-extended
 psycopg2-binary
 psutil
 python-dotenv
 boto3
 azure-mgmt-compute
 azure-identity
+bcrypt
